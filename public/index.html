@@ -43,6 +43,7 @@
     <span class="fi">📁</span><span id="folderText">未选择（不归类）</span><span class="car">▾</span>
   </button>
   <label class="chk tiny" title="打开时，会在选中的文件夹里再按卡组建一层：初始卡组 / 删2打 / 删1打1防 / 删2防…"><input type="checkbox" id="folderAuto" checked> 按卡组自动分子文件夹</label>
+  <label class="chk tiny" title="勾上以后，这批只出结果、不写进结果数据库（数据页里不会多出一条记录）。适合试参数、随手跑两把"><input type="checkbox" id="noDb"> 不入库</label>
   <span id="folderPreview" class="mini"></span>
 </div>
 
@@ -95,6 +96,7 @@
       <button id="shotImport" class="ghost small" title="从游戏截图识别卡组和遗物">截图导入</button>
       <button id="textImport" class="ghost small" title="用一句话描述怎么改初始卡组，比如「绿护卫，白能量汲取，删一打」">文字导入</button>
       <button id="exportSummary" class="ghost small" title="把当前卡组、升级、遗物、药水导出成一张结算图">导出结算图</button>
+      <button id="histImport" class="ghost small" title="读游戏里打过的局（history），把那一局的卡组、遗物、血量搬进计算器">历史存档</button>
       <button id="refresh" class="ghost small">刷新</button>
     </div>
     <div id="deckList" class="deck-list"></div>
@@ -111,7 +113,8 @@
   </section>
 
   <section class="panel mid-panel">
-    <div class="panel-head"><h3>测算结果</h3><button id="csv" class="ghost small" disabled>导出 CSV</button></div>
+    <!-- 2026-11-28 18:5x：中间算完就收起，入口常驻在标题栏 -->
+    <div class="panel-head"><h3>测算结果</h3><button id="reportSingle" class="ghost small" data-report="single" data-report-head="single" disabled title="明细在新开的网页里看">打开数据图 ↗</button><button id="csv" class="ghost small" disabled>导出 CSV</button></div>
     <!-- 2026-11-27 22:2x 他说的「中间的没做滚动，下面内容看不到」：结果区整体放进一个滚动容器 -->
     <div class="mid-body min-center" id="singleBody">
       <div id="resumeBar" class="resume-bar hidden"></div>
@@ -160,7 +163,9 @@
     <div class="panel-head">
       <h3>对比结果</h3>
       <label class="inline">预算ms<input id="cmpBudget" type="number" value="8000" style="width:70px"></label>
+      <label class="inline" title="库里已经有初始卡组的数据时勾上：只跑候选卡，不再每个方案都重跑一遍基线（省一半时间和样本）"><input id="cmpNoBase" type="checkbox"> 不跑基线</label>
       <span id="cmpProgress" class="muted tiny"></span>
+      <button id="cmpReport" class="ghost small" data-report="compare" data-report-head="compare" disabled title="明细在新开的网页里看">打开数据图 ↗</button>
       <button id="cmpRun" class="primary small push-right">开始对比</button>
     </div>
     <div id="cmpResult" class="cmp-result"><div class="empty">选 1–10 张卡，点「开始对比」</div></div>
@@ -183,6 +188,7 @@
       <h3>升级对比</h3>
       <label class="inline">预算ms<input id="upBudget" type="number" value="8000" style="width:70px"></label>
       <span id="upProgress" class="muted tiny"></span>
+      <button id="upReport" class="ghost small" data-report="upgrade" data-report-head="upgrade" disabled title="明细在新开的网页里看">打开数据图 ↗</button>
       <button id="upRun" class="primary small push-right">开始对比</button>
     </div>
     <div id="upResult" class="cmp-result"><div class="empty">在左边选要升级的牌（1–10 张），点「开始对比」</div></div>
@@ -217,6 +223,7 @@
       <h3>对比结果</h3>
       <label class="inline">预算ms<input id="restBudget" type="number" value="8000" style="width:70px"></label>
       <span id="restProgress" class="muted tiny"></span>
+      <button id="restReport" class="ghost small" data-report="rest" data-report-head="rest" disabled title="明细在新开的网页里看">打开数据图 ↗</button>
       <button id="restRun" class="primary small push-right">开始对比</button>
     </div>
     <div id="restResult" class="cmp-result"><div class="empty">选好卡和遗物条件，点「开始对比」</div></div>
@@ -237,6 +244,15 @@
     <span id="textWarn" class="muted tiny"></span>
     <button id="textApply" class="primary" disabled>用到卡组</button>
   </div>
+</dialog>
+
+<dialog id="histDlg">
+  <div class="dlg-head">
+    <h3>历史存档</h3>
+    <span id="histInfo" class="muted tiny"></span>
+    <button class="ghost" id="histDlgClose">关闭</button>
+  </div>
+  <div id="histList" class="hist-list"><div class="muted tiny" style="padding:10px 14px">读取中…</div></div>
 </dialog>
 
 <dialog id="potionDlg">

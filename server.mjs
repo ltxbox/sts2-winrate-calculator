@@ -153,6 +153,7 @@ function encounterIndex() {
 /** 跑完（或被终止但有结果）就把这次测算写进库。出错只记日志，不影响结果回给前端。 */
 function recordToDb(job, source = 'auto') {
   if (!store || !job) return;
+  if (job.noDb) return;   // 用户勾了「不入库」：只出结果，不写库
   try {
     if (store.getSetting('autoRecord') === '0') return;
     store.recordJob(publicJob(job), {
@@ -392,7 +393,20 @@ function buildRequest(job, deck, seed) {
     cards: [],
     // 遗物带的计数器（钢笔尖的攻击张数、各种「计数遗物」）要一起送进求解器，
     // 不然 A10 里同一个遗物在 0 层和 9 层会被算成一样。（2026-11-27 主人要求）
-    relics: job.relics.map(r => withRelicProps({ relicId: r, addWithoutObtainedEffects: true }, r, job.relicProps)),
+    // 2026-11-30 他报的 bug：初始遗物被「欧洛巴斯之触」换成先古版本后，求解器开新局仍会
+    // 自动塞一件原初始遗物，请求里再叠先古版就成了两件。实测（_tmp_starter/A）：把欧洛巴斯之触
+    // 按「拾取效果」注入（addWithoutObtainedEffects:false），它自己会把握着的初始遗物换成先古版，
+    // 遗物栏正好是先古版 + 这件，原初始遗物不在了。
+    relics: (() => {
+      const swap = starterSwapOf(job);
+      const out = [];
+      for (const r of job.relics || []) {
+        if (swap && r === swap.to) continue;              // 先古版由拾取效果换出来，别重复叠一件
+        const addAsIs = !(swap && r === 'TOUCH_OF_OROBAS');
+        out.push(withRelicProps({ relicId: r, addWithoutObtainedEffects: addAsIs }, r, job.relicProps));
+      }
+      return out;
+    })(),
     potions: job.potions.map(p => ({ potionId: p })),
     potionPolicyForTest: job.potionPolicy === 'Smart' ? 'Smart' : 'Disabled',
     preCombatPlayerCurrentHpOverride: null,
@@ -436,13 +450,20 @@ function buildRunRow(job, variant, seed, dir, sec, errTail, code) {
     const lostHp = Number.isFinite(hpVal) ? hpVal : (wonVal === false ? variant.hp : null);
     const turnVal = pick(q, 'combatEndedTurn');
     const enemyVal = pick(q, 'enemyHp');
+    const survivesVal = pick(q, 'survives');
     const deficitVal = pick(q, 'strategicHpDeficit');
+    // 「没杀完」≠「被打死」：没赢、玩家还活着、敌人还剩血 —— 这是搜索走到回合上限收手，
+    // 界面别把它显示成普通「负」，否则会让人以为掉这点血就死了（2026-11-28 实测 2000/20000 血都是这样）
+    const unfinished = wonVal === false && survivesVal === true
+      && Number.isFinite(enemyVal) && enemyVal > 0;
     row = {
       seed, won: wonVal === undefined ? null : !!wonVal,
       hpLost: lostHp,
       deficit: Number.isFinite(deficitVal) ? deficitVal : null,
       turns: Number.isFinite(turnVal) ? turnVal : null,
       enemyHp: Number.isFinite(enemyVal) ? enemyVal : null,
+      survives: survivesVal === undefined ? null : !!survivesVal,
+      unfinished,
       status: r.status || r.reachedMilestone || '?', sec,
     };
     if (!q && r.error) job.lastError = String(r.error);
@@ -716,12 +737,14 @@ function summarizeVariant(v) {
   // ---- 最好的一局 / 最差的一局：带上那一局的出牌顺序 ----
   const pickRun = row => (row ? {
     seed: row.seed, hpLost: row.hpLost, turns: row.turns, won: row.won, deficit: row.deficit,
-    enemyHp: row.enemyHp, sec: row.sec, order: Array.isArray(row.order) ? row.order : null,
+    enemyHp: row.enemyHp, survives: row.survives, unfinished: row.unfinished,
+    sec: row.sec, order: Array.isArray(row.order) ? row.order : null,
   } : null);
   const bestRow = valid.slice().sort((a, b) => (a.hpLost - b.hpLost) || ((b.won === true) - (a.won === true)))[0] || null;
   const worstRow = valid.slice().sort((a, b) => (b.hpLost - a.hpLost) || ((a.won === true) - (b.won === true)))[0] || null;
   v.summary = {
     runs: rows.length, wins, losses: rows.length - wins,
+    unfinished: rows.filter(r => r.unfinished).length,
     winrate: rows.length ? wins / rows.length : 0,
     avgHpLost: valid.length ? valid.reduce((s, r) => s + r.hpLost, 0) / valid.length : null,
     minHpLost: valid.length ? Math.min(...valid.map(r => r.hpLost)) : null,
@@ -760,6 +783,7 @@ function jobConfig(job) {
   return {
     id: job.id, mode: job.mode, seeds: job.seeds, meta: job.meta || null,
     relics: job.relics || [], relicProps: job.relicProps || {}, potions: job.potions || [],
+    starterSwap: job.starterSwap || null,
     encounter: job.encounter, character: job.character, ascension: job.ascension,
     gameMode: job.gameMode || 'Standard', dreadBoss: job.dreadBoss || '',
     profile: job.profile, beam: job.beam, nodes: job.nodes, concurrency: job.concurrency,
@@ -859,7 +883,8 @@ async function runVariants(job) {
 /* 每个变体算汇总 + 相对基线的差值（done 和 cancelled 两条路都用） */
 function finishSummaries(job) {
   for (const v of job.variants) if ((v.results || []).length) summarizeVariant(v);
-  const base = job.variants[0].summary;
+  const baseV = job.variants.find(v => v.key === 'base');
+  const base = baseV ? baseV.summary : null;
   for (const v of job.variants) {
     if (!v.summary) continue;
     v.summary.deltaWinratePp = base ? (v.summary.winrate - base.winrate) * 100 : null;
@@ -1012,7 +1037,7 @@ function estimateHtml(d) {
       const attr = (r.attribution || []).filter(a => a && a.cardId && num(a.damage) >= 1);
       const detail = `<tr class="mdetail"><td colspan="${cols}"><div class="dd">
         <div class="dd-stats">
-          <span>胜率 <b>${(wr * 100).toFixed(0)}%</b>${r.runs != null ? `<span class="muted"> · ${r.runs} 局</span>` : ''}</span>
+          <span>胜率 <b>${(wr * 100).toFixed(0)}%</b>${r.runs != null ? `<span class="muted"> · ${r.runs} 局</span>` : ''}${num(r.unfinished) > 0 ? `<span class="muted"> · 其中没杀完 ${num(r.unfinished)} 局（敌人还剩血，不是被打死）</span>` : ''}</span>
           <span>战损 <b>${lossTxt}</b>${range ? `<span class="muted">（${escHtml(range)}）</span>` : ''}${r.medianHpLost != null ? `<span class="muted"> · 中位数 ${Number(r.medianHpLost).toFixed(1)}</span>` : ''}</span>
           <span>回合 <b>${r.avgTurns == null ? '—' : escHtml(r.avgTurns)}</b></span>
           <span>${isCard ? '这张牌每局' : '每局打出'} <b>${playsTxt}</b></span>
@@ -1022,7 +1047,7 @@ function estimateHtml(d) {
         ${runHtml('最差的一局（掉血最多）', r.worst, 'worst')}
         ${attr.length ? attrBlockHtml(attr, '这只怪的伤害归因（打出的伤害各来自哪张牌）', { size: 116, max: 8, names }) : '<div class="muted">这只怪没记下伤害归因</div>'}
       </div></td></tr>`;
-      return `<tr class="mrow"><td><span class="caret">▸</span>${escHtml(r.name)}${lost ? ' <span class="lost">打不过</span>' : ''}</td>
+      return `<tr class="mrow"><td><span class="caret">▸</span>${escHtml(r.name)}${lost ? ' <span class="lost">打不过</span>' : ''}${num(r.unfinished) > 0 ? ` <span class="unfinished">没杀完 ${num(r.unfinished)}</span>` : ''}</td>
       <td class="num">${lossTxt}<span class="muted">${range ? '（' + escHtml(range) + '）' : ''}</span></td>
       <td class="num" style="color:${wr >= 0.999 ? '#7fd6a0' : wr > 0 ? '#e0b070' : '#d76a6a'}">${(wr * 100).toFixed(0)}%</td>
       ${isCard ? `<td class="num muted">${baseOf == null ? '—' : (baseOf * 100).toFixed(0) + '%'}</td>` : ''}
@@ -1119,6 +1144,7 @@ function estimateHtml(d) {
  .dd-stats{display:flex;gap:18px;flex-wrap:wrap;font-size:12.5px;color:#a8b6ca;margin-bottom:10px}
  .muted{color:#77849a;font-size:11.5px}
  .lost{color:#d76a6a;font-size:11px;border:1px solid #6b3a3a;border-radius:4px;padding:0 4px}
+ .unfinished{color:#e0b070;font-size:11px;border:1px solid #6b5530;border-radius:4px;padding:0 4px}
  .foot{margin-top:14px;color:#6f7c90;font-size:11.5px;line-height:1.8}
 </style></head><body>
 <h1>${escHtml(d.title || '单卡战损预估')}</h1>
@@ -1158,6 +1184,7 @@ function publicJob(job) {
     profile: job.profile, beam: job.beam, nodes: job.nodes, concurrency: job.concurrency,
     potionPolicy: job.potionPolicy, budget: job.budget, relics: job.relics, potions: job.potions,
     label: job.label || null,
+    noDb: !!job.noDb,
     variants: job.variants.map(publicVariant),
     meta: job.meta || null,
     gameMode: job.gameMode || 'Standard',
@@ -1171,6 +1198,49 @@ function publicJob(job) {
 
 /* ---------- 从游戏存档导入实时状态 ---------- */
 const START_RELICS = path.join(ROOT, 'data', 'characters_starting_relics.json');
+
+/* ---------- 初始遗物被「欧洛巴斯之触」换掉（2026-11-30） ---------- */
+// 求解器开新局必定自带角色初始遗物，请求里的遗物只是叠加（实测 B 组 relics=[DIVINE_RIGHT]）。
+// 所以「换成先古版本」不能靠「加一件先古版」实现，得让欧洛巴斯之触按拾取效果自己换。
+let assetStartingRelics = null;
+function startingRelicOf(character) {
+  if (assetStartingRelics === null) assetStartingRelics = readJson(path.join(ROOT, 'assets', 'starting_relics.json')) || {};
+  return assetStartingRelics[character] || null;
+}
+// 与游戏 TouchOfOrobas.GetUpgradedStarterRelic 一致（sts2-sim 同源）。存档带了 props.model_ids
+// 时以存档为准，这张表只是没带 props 时的兜底。
+const STARTER_UPGRADES = {
+  BURNING_BLOOD: 'BLACK_BLOOD',
+  RING_OF_THE_SNAKE: 'RING_OF_THE_DRAKE',
+  DIVINE_RIGHT: 'DIVINE_DESTINY',
+  BOUND_PHYLACTERY: 'PHYLACTERY_UNBOUND',
+  CRACKED_CORE: 'INFUSED_CORE',
+  SONG_BOW: 'STORYTELLER',
+};
+/** 这一局是不是把初始遗物换掉了：有就返回 { from, to }，没有返回 null。 */
+function starterSwapOf(job) {
+  if (!(job.relics || []).includes('TOUCH_OF_OROBAS')) return null;
+  const hint = job.starterSwap;
+  const from = (hint && hint.from) || startingRelicOf(job.character);
+  const to = (hint && hint.to) || (from && STARTER_UPGRADES[from]) || null;
+  return from && to ? { from, to } : null;
+}
+/** 存档里欧洛巴斯之触的 props.model_ids 记着「换前 / 换后」是哪两件。 */
+function starterSwapFromSave(rawRelics) {
+  for (const r of rawRelics || []) {
+    let ids = r && r.props && r.props.model_ids;
+    if (!ids) continue;
+    if (!Array.isArray(ids)) ids = [ids];
+    const val = name => {
+      const hit = ids.find(x => x && String(x.name) === String(name));
+      return hit && hit.value ? stripPrefix(hit.value, 'RELIC.') : null;
+    };
+    const from = val('StarterRelic');
+    const to = val('UpgradedRelic');
+    if (from && to) return { from, to };
+  }
+  return null;
+}
 
 // Steam 库位置：优先从 runtimeconfig 里的游戏路径反推，再兜几个常见位置
 function steamRoots() {
@@ -1211,6 +1281,133 @@ function findCurrentSave() {
   return cands[0] || null;
 }
 
+/* ---------- 历史存档（打过的局）：saves/history/*.run ---------- */
+// 2026-11-30 他提的「读我历史存档」：/api/import 只读进行中的 current_run.save，
+// 这里把每局打完之后留下的 history/*.run 读出来，能把那一局的卡组/遗物/血量原样搬进计算器。
+// 牌里带 current_upgrade_level 和 enchantment，所以升级态（含黯淡匕首的 N 级）也能还原。
+
+/** 所有 profile 的 history 目录（modded 和原版都算）。 */
+function historyDirs() {
+  const out = [];
+  const seen = new Set();
+  for (const root of steamRoots()) {
+    const ud = path.join(root, 'userdata');
+    let users = [];
+    try { users = fs.readdirSync(ud); } catch { continue; }
+    for (const u of users) {
+      for (const rel of [['2868840', 'remote', 'modded'], ['2868840', 'remote']]) {
+        const base = path.join(ud, u, ...rel);
+        let dirs = [];
+        try { dirs = fs.readdirSync(base); } catch { continue; }
+        for (const d of dirs) {
+          const h = path.join(base, d, 'saves', 'history');
+          // Windows 路径不分大小写，但 steamRoots() 里同一个目录可能有 D:\Steam / D:\steam 两种写法，
+          // 不去重同一批 .run 会被读两遍（2026-11-30 列表里每局都出现两次就是这个）。
+          const key = path.resolve(h).toLowerCase();
+          if (seen.has(key)) continue;
+          try { if (fs.statSync(h).isDirectory()) { seen.add(key); out.push({ dir: h, profile: `${rel[rel.length - 1]}/${d}` }); } } catch { }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+const HISTORY_DIRS = () => historyDirs().map(x => path.resolve(x.dir) + path.sep);
+const stripPrefix = (s, pre) => (s && String(s).toUpperCase().startsWith(pre) ? String(s).slice(pre.length) : s);
+// 859 个文件 × 100KB，每次打开列表都重解析太慢：按 mtime 缓存一份摘要
+const historyCache = new Map();
+
+/** 历史局的一行摘要（列表用，不解析整份，只要几个字段）。按 mtime 缓存。 */
+function historyItem(file, profile) {
+  let mt = 0;
+  try { mt = fs.statSync(file).mtimeMs; } catch { return null; }
+  const hit = historyCache.get(file);
+  if (hit && hit.mt === mt) return hit.item;
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const p = (j.players || [])[0] || {};
+    const nodes = (j.map_point_history || []).flat();
+    const last = nodes.length ? ((nodes[nodes.length - 1].player_stats || [])[0] || {}) : {};
+    const killed = j.killed_by_encounter && !/^NONE/i.test(j.killed_by_encounter) ? stripPrefix(j.killed_by_encounter, 'ENCOUNTER.') : null;
+    const item = {
+      path: file, profile,
+      character: stripPrefix(p.character, 'CHARACTER.'),
+      ascension: Number(j.ascension) || 0,
+      win: !!j.win, abandoned: !!j.was_abandoned,
+      seed: j.seed || '', gameMode: j.game_mode || '', buildId: j.build_id || '',
+      startTime: Number(j.start_time) || 0, runTime: Number(j.run_time) || 0,
+      floor: nodes.length, deckSize: (p.deck || []).length,
+      hp: last.current_hp ?? null, maxHp: last.max_hp ?? null,
+      killedBy: killed,
+    };
+    historyCache.set(file, { mt, item });
+    return item;
+  } catch { return null; }
+}
+
+function listHistory(limit = 40) {
+  const items = [];
+  // 同一局在 modded / 原版目录里可能各存一份（文件名就是局号），按文件名去重
+  const seen = new Set();
+  for (const { dir, profile } of historyDirs()) {
+    let files = [];
+    try { files = fs.readdirSync(dir).filter(f => f.endsWith('.run')); } catch { continue; }
+    for (const f of files) {
+      const k = f.toLowerCase();
+      if (seen.has(k)) continue;
+      const it = historyItem(path.join(dir, f), profile);
+      if (it) { seen.add(k); items.push(it); }
+    }
+  }
+  items.sort((a, b) => b.startTime - a.startTime);
+  return { total: items.length, items: items.slice(0, Math.max(1, Math.min(500, limit))) };
+}
+
+/** 读一局历史存档，形状和 /api/import 对齐（前端能复用同一套填充逻辑）。 */
+function importHistoryRun(file) {
+  const abs = path.resolve(String(file || ''));
+  const allowed = HISTORY_DIRS();
+  if (!allowed.some(d => abs.startsWith(d))) throw new Error('只能读历史存档目录里的文件');
+  if (!fs.existsSync(abs)) throw new Error('这一局的文件不在了：' + path.basename(abs));
+  const j = JSON.parse(fs.readFileSync(abs, 'utf8').replace(/^\uFEFF/, ''));
+  const p = (j.players || [])[0] || {};
+  const nodes = (j.map_point_history || []).flat();
+  const last = nodes.length ? ((nodes[nodes.length - 1].player_stats || [])[0] || {}) : {};
+
+  const deckMap = new Map();
+  for (const d of p.deck || []) {
+    const cardId = stripPrefix(d.id, 'CARD.');
+    if (!cardId) continue;
+    const lv = Math.max(0, Number(d.current_upgrade_level) || 0);
+    const encId = d.enchantment && d.enchantment.id ? stripPrefix(d.enchantment.id, 'ENCHANTMENT.') : null;
+    const encAmt = d.enchantment && d.enchantment.amount ? Number(d.enchantment.amount) : 0;
+    const key = `${cardId}|${lv}|${encId || ''}`;
+    if (!deckMap.has(key)) {
+      const item = { cardId, count: 0, upgradeLevels: lv };
+      if (encId) { item.enchantmentId = encId; item.enchantmentAmount = encAmt; }
+      deckMap.set(key, item);
+    }
+    deckMap.get(key).count++;
+  }
+  const rawRelics = p.relics || [];
+  const relics = rawRelics.map(r => stripPrefix(r && r.id, 'RELIC.')).filter(Boolean);
+  // 初始遗物被「欧洛巴斯之触」换掉时，存档里记着换前/换后两件（props.model_ids）
+  const starterSwap = starterSwapFromSave(rawRelics);
+  const potions = (p.potions || []).map(q => stripPrefix(q && q.id, 'POTION.')).filter(Boolean);
+  return {
+    ok: true, savePath: abs, savedAt: new Date((Number(j.start_time) || 0) * 1000).toISOString(),
+    character: stripPrefix(p.character, 'CHARACTER.'), hp: last.current_hp ?? null, maxHp: last.max_hp ?? null,
+    ascension: Number(j.ascension) || 0, actIndex: Math.max(0, (j.map_point_history || []).length - 1),
+    encounter: j.killed_by_encounter && !/^NONE/i.test(j.killed_by_encounter) ? stripPrefix(j.killed_by_encounter, 'ENCOUNTER.') : null,
+    deck: [...deckMap.values()], relics, relicProps: {}, potions, skippedRelics: [], starterSwap,
+    history: {
+      seed: j.seed || '', win: !!j.win, abandoned: !!j.was_abandoned,
+      runTime: Number(j.run_time) || 0, floor: nodes.length, buildId: j.build_id || '', gameMode: j.game_mode || '',
+    },
+  };
+}
+
 function importGameState() {
   const save = findCurrentSave();
   if (!save) throw new Error('找不到 current_run.save：先在游戏里进过房间');
@@ -1237,7 +1434,8 @@ function importGameState() {
   // 计数遗物的实际数字（钢笔尖 AttacksPlayed、各种计数器）存在 props 里，界面要显示、可改，
   // 所以和遗物 id 一起带出去；key 是遗物 id。
   const relicProps = {};
-  for (const r of p.relics || []) {
+  const rawRelics = p.relics || [];
+  for (const r of rawRelics) {
     const id = strip(r.id, 'RELIC.');
     if (!id) continue;
     const pr = r.props;
@@ -1272,6 +1470,7 @@ function importGameState() {
     ok: true, savePath: save.path, savedAt: new Date(save.mtime).toISOString(),
     character, hp: p.current_hp, maxHp: p.max_hp, ascension: j.ascension, actIndex: j.current_act_index,
     encounter, deck: [...deckMap.values()], relics, relicProps, potions, skippedRelics: skipped,
+    starterSwap: starterSwapFromSave(rawRelics),
   };
 }
 
@@ -1282,15 +1481,34 @@ function cardNames() {
   if (cardNameIndex) return cardNameIndex;
   const meta = readJson(path.join(ROOT, 'assets', 'meta.json')) || { cards: [] };
   const byName = new Map();
+  const alias = new Map();
   for (const c of meta.cards || []) {
     const n = String(c.name || '').replace(/[\s\u3000]+/g, '');
-    if (!n) continue;
-    if (!byName.has(n)) byName.set(n, []);
-    byName.get(n).push(String(c.id));
+    if (n) {
+      if (!byName.has(n)) byName.set(n, []);
+      byName.get(n).push(String(c.id));
+    }
+    // 2026-11-30：升级换名字的卡（黯淡匕首 → 精致匕首 3 级 → 无瑕匕首 6 级）
+    for (const a of c.aliases || []) {
+      const an = String((a && a.name) || '').replace(/[\s\u3000]+/g, '');
+      if (!an) continue;
+      alias.set(an, { cardId: String(c.id), level: Math.max(0, Number((a && a.level) || 0) || 0) });
+    }
   }
+  byName.alias = alias;
   cardNameIndex = byName;
   return byName;
 }
+
+/** 能无限升级的卡（meta 里 unlimitedUpgrade）：升级次数不按张数封顶。 */
+let _unlimitedUp = null;
+function unlimitedUpgradeCards() {
+  if (_unlimitedUp) return _unlimitedUp;
+  const meta = readJson(path.join(ROOT, 'assets', 'meta.json')) || { cards: [] };
+  _unlimitedUp = new Set((meta.cards || []).filter(c => c.unlimitedUpgrade).map(c => String(c.id)));
+  return _unlimitedUp;
+}
+const maxUpgradeLevel = (cardId, count) => (unlimitedUpgradeCards().has(String(cardId)) ? 999 : Math.max(1, Number(count) || 1));
 
 const squash = s => String(s || '').replace(/[\s\u3000]+/g, '');
 
@@ -1321,6 +1539,11 @@ function matchCardLine(line, character) {
   const byName = cardNames();
   let s = squash(line).replace(/[+＋]$/, '');
   if (!s) return null;
+  // 名字自带等级的那种卡，先认别名
+  if (byName.alias && byName.alias.has(s)) {
+    const a = byName.alias.get(s);
+    return { cardId: a.cardId, name: s, junk: 0, level: a.level };
+  }
   if (byName.has(s)) return { cardId: pickCardId(byName.get(s), character), name: s, junk: 0 };
   // 行尾带 +、前面带附魔图标（被 OCR 读成怪字）时，卡名是中间一段：取最长的命中
   let best = null;
@@ -1360,11 +1583,16 @@ function parseDeckText(text, character) {
     const m = /^(\d+)[xX×*]/.exec(s);
     if (m) { count = Math.max(1, Math.min(20, Number(m[1]))); s = s.slice(m[0].length); }
     const up = /[+＋]$/.test(s);
+    // 2026-11-30：升级次数（黯淡匕首可以无限升）——「3 级」「升级 3 次」
+    let lvExplicit = 0;
+    const lm = /(?:升级|强化)\s*(\d{1,2})\s*次/.exec(s) || /(\d{1,2})\s*(?:级|次升级|次强化)/.exec(s);
+    if (lm) { lvExplicit = Math.max(0, Math.min(999, Number(lm[1]))); s = s.replace(lm[0], ''); }
     const hit = matchCardLine(s, character);
     if (!hit) { if (line.length >= 2 && line.length <= 24) unmatched.push(line); continue; }
-    const key = `${hit.cardId}|${up ? 1 : 0}`;
+    const lv = lvExplicit || Number(hit.level) || (up ? 1 : 0);
+    const key = `${hit.cardId}|${lv}`;
     deck.set(key, (deck.get(key) || 0) + count);
-    rows.push({ cardId: hit.cardId, name: hit.name, count, upgradeLevels: up ? 1 : 0, raw: line });
+    rows.push({ cardId: hit.cardId, name: hit.name, count, upgradeLevels: lv, level: lv, raw: line });
   }
   const out = Array.from(deck.entries()).map(([k, count]) => {
     const [cardId, up] = k.split('|');
@@ -1410,7 +1638,12 @@ function newJob(body, mode, variants, meta) {
     variants, meta: meta || null,
     // 结果文件夹（归类路径，比如 骨头初始卡组对战一层弱怪数据测试/删2打）：跑完自动入库时写进 jobs.label
     label: String(body.label || '').trim().slice(0, 240) || null,
+    // 「不入库」：勾了就不写进结果数据库（recordToDb 里直接返回）
+    noDb: !!body.noDb,
     relics: body.relics || [], relicProps: body.relicProps || {}, potions: body.potions || [], encounter: body.encounter,
+    // 初始遗物被欧洛巴斯之触换掉时，存下「换前/换后」；请求构造要靠它决定怎么注入（见 starterSwapOf）
+    starterSwap: (body.starterSwap && body.starterSwap.from && body.starterSwap.to)
+      ? { from: String(body.starterSwap.from), to: String(body.starterSwap.to) } : null,
     character: body.character || 'NECROBINDER',
     ascension: modeSel.gameMode === 'Dread' ? 10 : (Number(body.ascension) || 0),
     gameMode: modeSel.gameMode, dreadBoss: modeSel.dreadBoss,
@@ -1577,7 +1810,11 @@ const server = http.createServer(async (req, res) => {
       if (cands.length > 10) return send(res, 400, { error: '最多十张候选卡' });
       const deck = normDeck(body.deck);
       const hp = Number(body.hp) || 0, maxHp = Number(body.maxHp) || 0;
-      const variants = [{ key: 'base', label: '基线（不放卡）', deck, hp, maxHp, results: [], summary: null }];
+      // 「不跑基线」：库里已经有初始卡组的数据时，每个方案都重跑一遍基线是纯浪费（一半样本、一半时间）。
+      // 勾上就只造候选卡的变体，汇总里的基线差值是 null，对照靠结果库里已有的初始卡组基线。
+      const noBase = !!body.noBaseline;
+      const variants = [];
+      if (!noBase) variants.push({ key: 'base', label: '基线（不放卡）', deck, hp, maxHp, results: [], summary: null });
       for (const c of cands) {
         const add = { cardId: c.cardId, count: 1, upgradeLevels: Number(c.upgradeLevels) || 0 };
         if (c.enchantmentId) { add.enchantmentId = c.enchantmentId; add.enchantmentAmount = Number(c.enchantmentAmount) || 0; }
@@ -1586,7 +1823,7 @@ const server = http.createServer(async (req, res) => {
           card: add, results: [], summary: null,
         });
       }
-      const job = newJob(body, 'compare', variants, { baseline: 'base' });
+      const job = newJob(body, 'compare', variants, { baseline: noBase ? null : 'base' });
       return send(res, 200, { id: job.id, variants: variants.length });
     }
 
@@ -1606,7 +1843,7 @@ const server = http.createServer(async (req, res) => {
       for (const idx of idxs) {
         const d = deck[idx];
         const up = Number(d.upgradeLevels) || 0;
-        if (up >= d.count) return send(res, 400, { error: `${d.cardId} 这一行已经没有可以升级的副本了（${up}/${d.count}）` });
+        if (up >= maxUpgradeLevel(d.cardId, d.count)) return send(res, 400, { error: `${d.cardId} 这一行已经没有可以升级的副本了（${up}/${d.count}）` });
         const upDeck = deck.map((x, i) => (i === idx ? { ...x, upgradeLevels: up + 1 } : x));
         variants.push({
           key: 'v' + variants.length, label: '升级 ' + d.cardId, deck: upDeck, hp, maxHp,
@@ -1636,7 +1873,7 @@ const server = http.createServer(async (req, res) => {
       if (tIdx >= 0) {
         const d = deck[tIdx];
         if (!d) return send(res, 400, { error: '这张牌不在卡组里' });
-        if ((Number(d.upgradeLevels) || 0) >= d.count) return send(res, 400, { error: `${d.cardId} 这一行已经没有可升级的副本了（${d.upgradeLevels || 0}/${d.count}）` });
+        if ((Number(d.upgradeLevels) || 0) >= maxUpgradeLevel(d.cardId, d.count)) return send(res, 400, { error: `${d.cardId} 这一行已经没有可升级的副本了（${d.upgradeLevels || 0}/${d.count}）` });
       }
       const upDeck = deck.map((d, i) => (i === tIdx ? { ...d, upgradeLevels: (Number(d.upgradeLevels) || 0) + 1 }
         : tIdx < 0 && d.cardId === tCard ? { ...d, upgradeLevels: (Number(d.upgradeLevels) || 0) + 1 } : d));
@@ -1700,6 +1937,16 @@ const server = http.createServer(async (req, res) => {
       } finally {
         try { fs.unlinkSync(file); } catch { }
       }
+    }
+    if (req.method === 'GET' && u.pathname === '/api/history') {
+      const limit = Number(u.searchParams.get('limit')) || 40;
+      try { return send(res, 200, listHistory(limit)); }
+      catch (e) { return send(res, 500, { error: String((e && e.message) || e) }); }
+    }
+    if (req.method === 'POST' && u.pathname === '/api/history/import') {
+      const body = await readBody(req);
+      try { return send(res, 200, importHistoryRun(body.path)); }
+      catch (e) { return send(res, 400, { error: String((e && e.message) || e) }); }
     }
     if (req.method === 'GET' && u.pathname === '/api/import') {
       try { return send(res, 200, importGameState()); }

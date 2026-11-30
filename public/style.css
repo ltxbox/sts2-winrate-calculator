@@ -113,6 +113,9 @@ input:focus, select:focus { outline: 1px solid var(--gold); }
 .res-row .tag-min { background: rgba(76,175,80,.16); color: #7bd88f; }
 .res-row .tag-max { background: rgba(220,80,80,.16); color: #ef8b8b; }
 .res-row.win .won { color: var(--green); } .res-row.loss .won { color: var(--red); }
+/* 没杀完：没赢但玩家没死、敌人还剩血（搜索到回合上限收手），用琥珀色区别于「被打死」的红色 */
+.res-row.unfinished .won { color: #e0b070; font-size: 11px; }
+.res-row.unfinished { grid-template-columns: minmax(0,1fr) 58px auto; }
 .res-row .won { font-weight: 700; }
 .empty { color: var(--muted); padding: 16px; text-align: center; font-size: 12px; }
 
@@ -525,3 +528,13 @@ dialog::backdrop { background: #000a; }
 .modal-foot { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid #262d39; }
 .modal-foot input[type=text] { width: 220px; }
 .modal-foot .spacer { flex: 1; }
+
+/* 2026-11-30 历史存档列表（读 history/*.run） */
+.hist-list { max-height: 62vh; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; }
+.hist-row { display: flex; align-items: center; gap: 10px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; font-size: 12px; }
+.hist-row:hover { border-color: var(--gold); background: rgba(255,255,255,.03); }
+.hist-row .h-res { width: 22px; text-align: center; font-weight: 700; }
+.hist-row .h-res.win { color: #7bd88f; }
+.hist-row .h-res.lose { color: #e8837a; }
+.hist-row .h-main { flex: 1; min-width: 0; }
+.hist-row .h-sub { color: var(--muted); font-size: 11px; margin-top: 2px; }

@@ -34,6 +34,9 @@
     const count = Math.max(1, clampInt(d.count, 1, 99));
     const rawUp = d.upCount != null ? d.upCount : (d.upgradeLevels ? count : 0);
     const upCount = clampInt(rawUp, 0, count);
+    // 2026-11-30：升级等级不再只有 0/1 —— 黯淡匕首这种「可以升级任意次」的卡要有 N 级。
+    // 等级 >1 时整行都是这个等级（upCount 等于张数），1 级及以下还是老语义。
+    const levels = clampInt(d.upgradeLevels != null ? d.upgradeLevels : (upCount > 0 ? 1 : 0), 0, 999);
     const enchantmentId = d.enchantmentId || null;
     // 老数据/老存档只有 enchantmentId、《没有》enchCount —— 那时的语义是「整组都附魔」，
     // 所以这里缺省成 count，保持旧行为不变；显式给了 0 才是「一张都不附」。
@@ -42,7 +45,8 @@
     return {
       cardId: d.cardId,
       count,
-      upCount,
+      upCount: levels > 1 ? count : upCount,
+      upgradeLevels: levels,
       enchantmentId,
       enchantmentAmount: Number(d.enchantmentAmount) || 0,
       enchCount,
@@ -55,6 +59,13 @@
     for (const raw of deck) {
       const d = normalizeEntry(raw);
       const { count: n, upCount: up, enchCount: ench, enchantmentId } = d;
+      // 等级 >1 的卡（黯淡匕首）：不拆条，整条按这个等级发出去
+      if (d.upgradeLevels > 1) {
+        const one = { cardId: d.cardId, count: n, upgradeLevels: d.upgradeLevels };
+        if (ench > 0) { one.enchantmentId = enchantmentId; one.enchantmentAmount = d.enchantmentAmount; }
+        out.push(one);
+        continue;
+      }
       const both = Math.max(0, up + ench - n);
       const plain = n - up - ench + both;
       const upOnly = up - both;
@@ -155,15 +166,24 @@
     return [1, s];
   }
 
-  /** 卡名索引：squash(名) → [id]；同名卡按角色挑。 */
+  /** 卡名索引：squash(名) → [id]；同名卡按角色挑。别名（黯淡/精致/无瑕匕首）单独存一张表。 */
   function nameIndex(cards) {
     const byName = new Map();
+    const alias = new Map();
     for (const c of cards || []) {
       const n = squashName(c.name);
-      if (!n) continue;
-      if (!byName.has(n)) byName.set(n, []);
-      byName.get(n).push(String(c.id));
+      if (n) {
+        if (!byName.has(n)) byName.set(n, []);
+        byName.get(n).push(String(c.id));
+      }
+      // 2026-11-30：升级换名字的卡（黯淡匕首 → 精致匕首(3级) → 无瑕匕首(6级)）
+      for (const a of c.aliases || []) {
+        const an = squashName(typeof a === 'string' ? a : (a && a.name));
+        if (!an) continue;
+        alias.set(an, { cardId: String(c.id), level: Math.max(0, Number((a && a.level) || 0) || 0) });
+      }
     }
+    byName.alias = alias;
     return byName;
   }
   const pickId = (ids, character) => {
@@ -180,6 +200,12 @@
   function findCard(token, cards, byName, starterNames, character) {
     const t = squashName(token);
     if (!t) return null;
+    // 升级改名的那种卡：名字本身就代表一个等级（精致匕首 = 3 级）
+    const al = byName.alias && byName.alias.get(t);
+    if (al) {
+      const c0 = (cards || []).find(x => String(x.id) === al.cardId);
+      return { cardId: al.cardId, name: c0 ? c0.name : t, level: al.level };
+    }
     if (byName.has(t)) {
       const id = pickId(byName.get(t), character);
       const c = (cards || []).find(x => String(x.id) === id);
@@ -232,6 +258,7 @@
       if (!row) { row = { cardId, count: 0, upCount: 0 }; at.set(cardId, row); lines.push(row); }
       row.count += n;
       row.upCount += up;
+      if (Number(d.upgradeLevels) > 1) row.upgradeLevels = Number(d.upgradeLevels);
     }
 
     const rows = [];
@@ -249,6 +276,10 @@
       if (UP_COLOR.test(s)) { up = true; s = s.replace(UP_COLOR, ''); }
       else if (PLAIN_COLOR.test(s)) { up = false; s = s.replace(PLAIN_COLOR, ''); }
       if (/[+＋]$/.test(s)) { up = true; s = s.replace(/[+＋]$/, ''); }
+      // 2026-11-30：升级次数（黯淡匕首这种可以无限升的）——「黯淡匕首3级」「升级3次」「3次升级」
+      let lv = null;
+      const lm = /(?:升级|强化)\s*(\d{1,2})\s*次/.exec(s) || /(\d{1,2})\s*(?:级|次升级|次强化)/.exec(s);
+      if (lm) { lv = Math.max(0, Math.min(999, Number(lm[1]))); s = s.replace(lm[0], ''); }
       s = s.replace(/^(的|张|个)/, '').replace(/(牌|卡)$/, '');
       const hit = findCard(s, cards, byName, starterNames, character) || findCard(raw.replace(/^[删去掉移除减少扣-]+/, ''), cards, byName, starterNames, character);
       if (!hit) { unmatched.push(raw); continue; }
@@ -266,14 +297,17 @@
       } else {
         let row = at.get(hit.cardId);
         if (!row) { row = { cardId: hit.cardId, count: 0, upCount: 0 }; at.set(hit.cardId, row); lines.push(row); }
+        // 名字自带等级（精致匕首 = 3 级）时也算升级次数
+        if (lv == null && hit.level) lv = hit.level;
         row.count += n;
-        if (up) row.upCount += n;
-        rows.push({ op: 'add', cardId: hit.cardId, name: hit.name, count: n, up: up === true, raw });
+        if (lv != null && lv > 0) { row.upgradeLevels = Math.max(row.upgradeLevels || 0, lv); row.upCount = row.count; }
+        else if (up) row.upCount += n;
+        rows.push({ op: 'add', cardId: hit.cardId, name: hit.name, count: n, up: up === true || (lv != null && lv > 0), level: lv, raw });
       }
     }
     const deck = lines
       .filter(r => r.count > 0)
-      .map(r => normalizeEntry({ cardId: r.cardId, count: r.count, upCount: Math.min(r.count, r.upCount) }));
+      .map(r => normalizeEntry({ cardId: r.cardId, count: r.count, upCount: Math.min(r.count, r.upCount), upgradeLevels: r.upgradeLevels || 0 }));
     return { deck, rows, unmatched, total: deck.reduce((s, d) => s + d.count, 0) };
   }
 

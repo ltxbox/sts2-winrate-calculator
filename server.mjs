@@ -430,6 +430,15 @@ function pick(obj, name) {
   return undefined;
 }
 
+/* 金币（2026-12-02）：请求里 gold 不填 / 空串 = 不覆盖，按模拟器默认；填了（含 0）就按这个数算。
+   「我的小钱钱」这类牌伤害是按金币算的，以前计算器一律按 0 金币跑，那张牌等于 0 伤害。 */
+function goldOf(body) {
+  const v = body ? body.gold : null;
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
 function prepareRunRequest(job, variant, seed) {
   const dir = path.join(job.dir, variant.key, String(seed).replace(/[^\w.-]/g, '_'));
   fs.mkdirSync(dir, { recursive: true });
@@ -510,6 +519,8 @@ function runOne(job, variant, seed) {
     // 1.0.3 官方 build 不认，传了会直接退——所以更新 harness 后别换回官方 exe。
     if (variant.hp > 0) args.push('--player-hp', String(variant.hp));
     if (variant.maxHp > 0) args.push('--player-max-hp', String(variant.maxHp));
+    // 金币：像「我的小钱钱」这种牌伤害按金币算，不传就是 0（2026-12-02）
+    if (Number.isFinite(variant.gold) && variant.gold >= 0) args.push('--player-gold', String(variant.gold));
     const started = Date.now();
     let child;
     let errTail = '';
@@ -614,6 +625,7 @@ async function runOneServe(job, slot, variant, seed) {
     const msg = await slot.worker.send({
       request: reqPath, out: dir, label: String(seed),
       hp: variant.hp > 0 ? variant.hp : 0, maxHp: variant.maxHp > 0 ? variant.maxHp : 0,
+      gold: Number.isFinite(variant.gold) && variant.gold >= 0 ? variant.gold : -1,
     });
     const sec = Math.round((Date.now() - started) / 100) / 10;
     const tail = slot.worker ? slot.worker.tail : '';
@@ -790,7 +802,7 @@ function jobConfig(job) {
     potionPolicy: job.potionPolicy, budget: job.budget, actIndex: job.actIndex || 0,
     createdAt: job.startedAt || Date.now(),
     label: job.label || null,
-    variants: (job.variants || []).map(v => ({ key: v.key, label: v.label, deck: v.deck, card: v.card || null, hp: v.hp, maxHp: v.maxHp })),
+    variants: (job.variants || []).map(v => ({ key: v.key, label: v.label, deck: v.deck, card: v.card || null, hp: v.hp, maxHp: v.maxHp, gold: v.gold ?? null })),
   };
 }
 function saveJobConfig(job) {
@@ -895,7 +907,7 @@ function finishSummaries(job) {
 
 function publicVariant(v) {
   return {
-    key: v.key, label: v.label, hp: v.hp, maxHp: v.maxHp,
+    key: v.key, label: v.label, hp: v.hp, maxHp: v.maxHp, gold: v.gold ?? null,
     deck: v.deck, card: v.card || null,
     results: v.results, summary: v.summary || null,
   };
@@ -1614,15 +1626,13 @@ function ocrImage(file) {
 }
 
 /* ---------- 模式校验：标准 / 恐惧 ---------- */
-// 知识恶魔的领域在战斗开始时要玩家选「灾祸」，离线夹具没有这个选择器（会 NullReference 崩），先挡掉。
-const DREAD_UNSUPPORTED = new Set(['KNOWLEDGE_DEMON_BOSS']);
+// 2026-12-04 23:2x：知识恶魔（KNOWLEDGE_DEMON_BOSS）放开了。
+// 以前道中 + 知识恶魔支配时，夹具会卡在「等玩家出牌阶段」120 秒超时（游戏要在开局选「灾祸」，headless 答不了）。
+// 现在的修法是让游戏停在选灾祸之前、由求解器把这次选择当首回合决策（turnSetupChoices），harness 自带在包里。
 function resolveMode(body) {
   if (body.gameMode !== 'Dread') return { gameMode: 'Standard', dreadBoss: '' };
   const boss = String(body.dreadBoss || '');
   if (!boss) throw Object.assign(new Error('恐惧模式要选一个「恐惧首领」——领域效果由它决定。'), { status: 400 });
-  if (DREAD_UNSUPPORTED.has(boss)) {
-    throw Object.assign(new Error('知识恶魔的领域在战斗开始要选「灾祸」，离线模拟没有这个选择器，暂时算不了。换一个恐惧首领吧。'), { status: 400 });
-  }
   return { gameMode: 'Dread', dreadBoss: boss };
 }
 
@@ -1796,7 +1806,7 @@ const server = http.createServer(async (req, res) => {
       if (!body.deck || !body.deck.length) return send(res, 400, { error: '卡组不能为空' });
       if (!requireEncounter(body, res)) return;
       const deck = normDeck(body.deck);
-      const v = { key: 'base', label: '当前卡组', deck, hp: Number(body.hp) || 0, maxHp: Number(body.maxHp) || 0, results: [], summary: null };
+      const v = { key: 'base', label: '当前卡组', deck, hp: Number(body.hp) || 0, maxHp: Number(body.maxHp) || 0, gold: goldOf(body), results: [], summary: null };
       const job = newJob(body, 'single', [v]);
       return send(res, 200, { id: job.id, total: 0, variants: 1 });
     }
@@ -1809,17 +1819,17 @@ const server = http.createServer(async (req, res) => {
       if (!cands.length) return send(res, 400, { error: '至少给一张候选卡' });
       if (cands.length > 10) return send(res, 400, { error: '最多十张候选卡' });
       const deck = normDeck(body.deck);
-      const hp = Number(body.hp) || 0, maxHp = Number(body.maxHp) || 0;
+      const hp = Number(body.hp) || 0, maxHp = Number(body.maxHp) || 0, gold = goldOf(body);
       // 「不跑基线」：库里已经有初始卡组的数据时，每个方案都重跑一遍基线是纯浪费（一半样本、一半时间）。
       // 勾上就只造候选卡的变体，汇总里的基线差值是 null，对照靠结果库里已有的初始卡组基线。
       const noBase = !!body.noBaseline;
       const variants = [];
-      if (!noBase) variants.push({ key: 'base', label: '基线（不放卡）', deck, hp, maxHp, results: [], summary: null });
+      if (!noBase) variants.push({ key: 'base', label: '基线（不放卡）', deck, hp, maxHp, gold, results: [], summary: null });
       for (const c of cands) {
         const add = { cardId: c.cardId, count: 1, upgradeLevels: Number(c.upgradeLevels) || 0 };
         if (c.enchantmentId) { add.enchantmentId = c.enchantmentId; add.enchantmentAmount = Number(c.enchantmentAmount) || 0; }
         variants.push({
-          key: 'v' + variants.length, label: c.cardId, deck: [...deck, add], hp, maxHp,
+          key: 'v' + variants.length, label: c.cardId, deck: [...deck, add], hp, maxHp, gold,
           card: add, results: [], summary: null,
         });
       }
@@ -1838,15 +1848,15 @@ const server = http.createServer(async (req, res) => {
         .filter(i => Number.isInteger(i) && i >= 0 && i < deck.length))];
       if (idxs.length < 1) return send(res, 400, { error: '至少选一张要升级的牌' });
       if (idxs.length > 10) return send(res, 400, { error: '最多十张候选卡' });
-      const hp = Number(body.hp) || 0, maxHp = Number(body.maxHp) || 0;
-      const variants = [{ key: 'base', label: '基线（不升级）', deck, hp, maxHp, results: [], summary: null }];
+      const hp = Number(body.hp) || 0, maxHp = Number(body.maxHp) || 0, gold = goldOf(body);
+      const variants = [{ key: 'base', label: '基线（不升级）', deck, hp, maxHp, gold, results: [], summary: null }];
       for (const idx of idxs) {
         const d = deck[idx];
         const up = Number(d.upgradeLevels) || 0;
         if (up >= maxUpgradeLevel(d.cardId, d.count)) return send(res, 400, { error: `${d.cardId} 这一行已经没有可以升级的副本了（${up}/${d.count}）` });
         const upDeck = deck.map((x, i) => (i === idx ? { ...x, upgradeLevels: up + 1 } : x));
         variants.push({
-          key: 'v' + variants.length, label: '升级 ' + d.cardId, deck: upDeck, hp, maxHp,
+          key: 'v' + variants.length, label: '升级 ' + d.cardId, deck: upDeck, hp, maxHp, gold,
           card: { cardId: d.cardId, upgradeLevels: 0 }, results: [], summary: null,
         });
       }
@@ -1859,7 +1869,7 @@ const server = http.createServer(async (req, res) => {
       if (!body.deck || !body.deck.length) return send(res, 400, { error: '卡组不能为空' });
       if (!requireEncounter(body, res)) return;
       const deck = normDeck(body.deck);
-      const hp = Number(body.hp) || 0, maxHp = Number(body.maxHp) || 0;
+      const hp = Number(body.hp) || 0, maxHp = Number(body.maxHp) || 0, gold = goldOf(body);
       const opts = body.rest || {};
       const pillow = !!opts.pillow, furnace = !!opts.furnace;
       const pct = Number(opts.healPercent ?? 30) / 100;
@@ -1885,8 +1895,8 @@ const server = http.createServer(async (req, res) => {
       const restHp = Math.min(restMax, hp + heal + (furnace ? 5 : 0));
 
       const variants = [
-        { key: 'upgrade', label: '升级 ' + targetLabel, deck: upDeck, hp, maxHp, results: [], summary: null },
-        { key: 'rest', label: '睡觉回血', deck, hp: restHp, maxHp: restMax, results: [], summary: null },
+        { key: 'upgrade', label: '升级 ' + targetLabel, deck: upDeck, hp, maxHp, gold, results: [], summary: null },
+        { key: 'rest', label: '睡觉回血', deck, hp: restHp, maxHp: restMax, gold, results: [], summary: null },
       ];
       const job = newJob(body, 'rest', variants, {
         targetCardId: targetLabel, targetIndex: tIdx,
@@ -1984,6 +1994,36 @@ const server = http.createServer(async (req, res) => {
       const r = cancelJob(job);
       if (!r.ok) return send(res, 409, r);
       return send(res, 200, { id, status: 'cancelled', killed: r.killed, done: r.done, total: r.total });
+    }
+    /* 删掉一个任务（2026-12-02 他要的：很久以前没跑完的挂在「没跑完」条上，删不掉）。
+       只删磁盘上的 runs/<id> 和内存里那条；正在跑的拒绝，先终止再删。 */
+    if (req.method === 'DELETE' && /^\/api\/job\/[^/]+$/.test(u.pathname)) {
+      const id = decodeURIComponent(u.pathname.slice('/api/job/'.length));
+      const job = jobs.get(id);
+      if (job && job.status === 'running') return send(res, 409, { error: '这个任务还在跑，先点终止再删' });
+      const dir = (job && job.dir) || path.join(RUNS, id);
+      try {
+        if (dir && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+      } catch (e) { return send(res, 500, { error: '删不掉：' + (e && e.message || e) }); }
+      if (job) jobs.delete(id);
+      return send(res, 200, { ok: true, id });
+    }
+    /* 一次清掉所有「没跑完」（跳过正在跑的）：给那条横条一个「全部删掉」的出口 */
+    if (req.method === 'POST' && u.pathname === '/api/jobs/unfinished/clear') {
+      const removed = [];
+      const failed = [];
+      for (const item of unfinishedJobs()) {
+        const id = item.id;
+        const job = jobs.get(id);
+        if (job && job.status === 'running') continue;
+        const dir = (job && job.dir) || path.join(RUNS, id);
+        try {
+          if (dir && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+          if (job) jobs.delete(id);
+          removed.push(id);
+        } catch (e) { failed.push({ id, error: String(e && e.message || e) }); }
+      }
+      return send(res, 200, { ok: true, removed: removed.length, ids: removed, failed });
     }
     if (req.method === 'GET' && u.pathname.startsWith('/api/job/')) {
       const id = u.pathname.slice('/api/job/'.length);

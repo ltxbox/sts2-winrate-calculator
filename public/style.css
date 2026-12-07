@@ -422,6 +422,8 @@ dialog::backdrop { background: #000a; }
 .resume-bar .rtitle { color: var(--gold); font-size: 12px; font-weight: 700; }
 .resume-bar .rjob { display: inline-flex; align-items: center; gap: 6px; background: #222834; border: 1px solid var(--line); border-radius: 8px; padding: 3px 8px; font-size: 12px; }
 .resume-bar .rjob .rmeta { color: var(--muted); font-size: 11px; }
+/* 继续跑 / 删掉 这两个按钮别被挤成两行（2026-12-02） */
+.resume-bar .rjob button { white-space: nowrap; flex: 0 0 auto; }
 .mid-queue .q-reports { padding: 2px 8px 8px; font-size: 11px; color: var(--muted); }
 .mid-queue .q-reports a { color: #6aa9ff; }
 

@@ -16,6 +16,7 @@
     <label>角色<select id="character"></select></label>
     <label>当前血量<input id="hp" type="number" min="1" max="999" value="37"></label>
     <label>最大血量<input id="maxhp" type="number" min="1" max="999" value="66" title="切角色会自动填该角色的初始上限，也可以自己改"></label>
+    <label title="有些牌的伤害按金币算（比如「我的小钱钱」：每 20 金币造成 1 点伤害）。留空 = 不指定，按模拟器默认。">当前金币<input id="gold" type="number" min="0" max="99999" placeholder="留空=默认"></label>
     <label>飞升<input id="ascension" type="number" min="0" max="20" value="10"></label>
     <label>模式<select id="gameMode" title="恐惧模式只有进阶 10，领域效果由「恐惧首领」决定"><option value="Standard">标准</option><option value="Dread">恐惧</option></select></label>
     <label id="dreadWrap" style="display:none">恐惧首领<select id="dreadBoss"></select></label>

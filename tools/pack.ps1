@@ -15,11 +15,11 @@ $ErrorActionPreference = 'Stop'
 $app = 'D:\tts-server\sts2-ui'
 $pkgSrc = Join-Path $app 'pack'
 $harnessSrc = Join-Path $app 'harness'
-$solverDll = 'D:\tts-server\solver-1.0.8\unpacked\CombatSolver.dll'
+$solverDll = 'D:\tts-server\pr278\CombatSolver-d473297e4e7643b5bbdf0a1969aa3c7c9b7bbbfd\.godot\mono\temp\bin\Release\CombatSolver.dll'
 # 2026-11-28：改成带 Rust 内核的 dll（PR#278 合并版）。rust 库按 dll 同级 rust-kernel\ 找，必须一起带。
-# 2026-12-04：升级到官方 1.0.8（GitHub 发布、工坊待审）。dll 与 rust-kernel 一起换，
-# 版本必须配对——rust 内核是 dll 的同批产物，不能混用旧包里的。
-$rustKernelDir = 'D:\tts-server\solver-1.0.8\unpacked\rust-kernel'
+# 2026-12-04 23:3x：1.3.2 用的是 1.0.9 + 知识恶魔修复的开发版 dll（dev 构建没 stage rust 内核），
+# rust-kernel 取 1.0.9 发布包里的那份，两者必须配对——rust 内核和 dll 不能混用别的版本。
+$rustKernelDir = 'D:\tts-server\solver-1.0.9\unpacked\rust-kernel'
 $nodeExe = 'C:\Users\123\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe'
 $assetsSrc = Join-Path $app 'assets_web'
 $utf8 = New-Object Text.UTF8Encoding($false)

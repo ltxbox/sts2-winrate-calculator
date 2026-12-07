@@ -26,6 +26,15 @@ const DEFAULT_DECK = [
 ];
 const DEFAULT_RELICS = ['PRECARIOUS_SHEARS', 'STRIKE_DUMMY', 'KUNAI', 'STONE_CRACKER'];
 
+/* 金币（2026-12-02）：空 = 不指定（按模拟器默认）；填了（含 0）= 按这个数算。
+   「我的小钱钱」这种「每 20 金币造成 1 点伤害」的牌，不吃这个数就等于 0 伤害。 */
+function goldValue() {
+  const v = state.gold;
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
 const state = {
   meta: null,
   startingDecks: {},
@@ -36,6 +45,8 @@ const state = {
   encounter: 'SOUL_FYSH_BOSS',
   character: 'NECROBINDER',
   hp: 37, maxHp: 66, ascension: 10, actIndex: 0,
+  // 金币：null = 不指定；数字（含 0）= 按这个算（见上面 goldValue()）
+  gold: null,
   gameMode: 'Standard', dreadBoss: '', dreadList: [], serverCaps: null,
   count: 100, prefix: 'HISRUN', potionPolicy: 'Disabled', concurrency: 0,
   jobId: null, timer: null, job: null, running: false, encKind: 'boss', encMap: '全部', encGroups: [],
@@ -472,7 +483,7 @@ function saveLocal() {
         deck: state.deck, relics: state.relics, potions: state.potions, relicProps: state.relicProps,
         starterSwap: state.starterSwap || null,
         character: state.character, encounter: state.encounter, encKind: state.encKind, encMap: state.encMap || '全部', encGroups: state.encGroups || [], encGroups: state.encGroups || [],
-        hp: state.hp, maxHp: state.maxHp, ascension: state.ascension, actIndex: state.actIndex,
+        hp: state.hp, maxHp: state.maxHp, gold: state.gold, ascension: state.ascension, actIndex: state.actIndex,
         gameMode: state.gameMode, dreadBoss: state.dreadBoss,
         count: state.count, prefix: state.prefix, potionPolicy: state.potionPolicy,
         concurrency: state.concurrency || 0,
@@ -519,6 +530,7 @@ function loadLocal() {
   if (Array.isArray(s.encGroups)) state.encGroups = s.encGroups.filter(k => GROUP_KINDS[k]);
   if (Number.isFinite(s.hp)) state.hp = s.hp;
   if (Number.isFinite(s.maxHp)) state.maxHp = s.maxHp;
+      if (s.gold === null || Number.isFinite(s.gold)) state.gold = s.gold;
   if (Number.isFinite(s.ascension)) state.ascension = s.ascension;
   if (Number.isFinite(s.actIndex)) state.actIndex = s.actIndex;
   if (s.gameMode === 'Dread' || s.gameMode === 'Standard') state.gameMode = s.gameMode;
@@ -549,6 +561,7 @@ function loadLocal() {
 function syncInputs() {
   const set = (id, v) => { const el = $('#' + id); if (el != null && v != null) el.value = v; };
   set('hp', state.hp); set('maxhp', state.maxHp); set('ascension', state.ascension);
+  set('gold', state.gold == null ? '' : state.gold);
   set('count', state.count); set('prefix', state.prefix); set('potionPolicy', state.potionPolicy);
   const gm = $('#gameMode'); if (gm) gm.value = state.gameMode;
   renderConcurrencyPicker();
@@ -592,7 +605,8 @@ function dreadNameOf(id) {
 }
 
 /* ---------- 恐惧模式：选「恐惧首领」（领域来源）+ 锁死 A10 ---------- */
-const DREAD_UNSUPPORTED = ['KNOWLEDGE_DEMON_BOSS'];   // 战斗中要选「灾祸」，离线没有这个选择器
+// 2026-12-04：知识恶魔（KNOWLEDGE_DEMON_BOSS）不再标「暂不支持」——夹具会停在选灾祸之前，
+// 由求解器把「选什么灾祸」当首回合决策一起算（结果里能看到 turnSetupChoices）。
 function renderDread() {
   const wrap = $('#dreadWrap'), sel = $('#dreadBoss'), asc = $('#ascension'), gm = $('#gameMode');
   if (!wrap || !sel || !asc) return;
@@ -609,14 +623,10 @@ function renderDread() {
   if (!isDread) { asc.disabled = false; asc.title = ''; return; }
   const list = state.dreadList || [];
   if (!sel.options.length) {
-    sel.innerHTML = list.map(d => {
-      const bad = DREAD_UNSUPPORTED.includes(d.encounterId);
-      return `<option value="${esc(d.encounterId)}"${bad ? ' disabled' : ''}>${esc(d.name)}${bad ? '（暂不支持）' : ''}</option>`;
-    }).join('');
+    sel.innerHTML = list.map(d => `<option value="${esc(d.encounterId)}">${esc(d.name)}</option>`).join('');
   }
-  if (!state.dreadBoss || !list.some(d => d.encounterId === state.dreadBoss && !DREAD_UNSUPPORTED.includes(d.encounterId))) {
-    const first = list.find(d => !DREAD_UNSUPPORTED.includes(d.encounterId));
-    state.dreadBoss = first ? first.encounterId : '';
+  if (!state.dreadBoss || !list.some(d => d.encounterId === state.dreadBoss)) {
+    state.dreadBoss = list.length ? list[0].encounterId : '';
   }
   sel.value = state.dreadBoss;
   const cur = list.find(d => d.encounterId === state.dreadBoss);
@@ -817,7 +827,7 @@ async function runSelftest() {
     const body = {
       deck: deckForRequest(), relics: relicsForRequest(), potions: state.potions,
       encounter: state.encounter, character: state.character, ascension: state.ascension,
-      actIndex: state.actIndex || 0, hp: state.hp, maxHp: state.maxHp,
+      actIndex: state.actIndex || 0, hp: state.hp, maxHp: state.maxHp, gold: goldValue(),
       ...modePayload(), count: 1, prefix: 'SELFTEST', potionPolicy: state.potionPolicy,
       concurrency: 1, noDb: true, profile: 'VeryHigh', beam: 60, nodes: 20000, budget: 1500,
     };
@@ -878,6 +888,13 @@ function bindTop() {
       }
     });
     if (id === 'potionPolicy') el.addEventListener('change', () => { state.potionPolicy = el.value; });
+  }
+  { // 金币：留空 = 不指定（null），填了就按这个数算（「我的小钱钱」这类牌要用）
+    const g = $('#gold');
+    if (g) g.addEventListener('input', () => {
+      const v = g.value.trim();
+      state.gold = v === '' ? null : Math.max(0, Math.floor(Number(v) || 0));
+    });
   }
   const csSel = $('#concurrency');
   if (csSel) csSel.addEventListener('change', () => {
@@ -1452,6 +1469,8 @@ function applySaveData(j) {
   if (j.character) state.character = j.character;
   if (j.hp != null) { state.hp = j.hp; $('#hp').value = j.hp; }
   if (j.maxHp != null) { state.maxHp = j.maxHp; $('#maxhp').value = j.maxHp; }
+  // 金币也一起搬进来（「我的小钱钱」这类牌的伤害按金币算）
+  if (j.gold != null) { state.gold = j.gold; const ge = $('#gold'); if (ge) ge.value = j.gold; }
   if (j.ascension != null) { state.ascension = j.ascension; $('#ascension').value = j.ascension; }
   state.actIndex = j.actIndex || 0;
   if (j.encounter) state.encounter = j.encounter;
@@ -1858,8 +1877,32 @@ function renderResumeBar(list) {
       <b>${esc(j.encounterName || j.encounter || '（没记遭遇）')}</b>
       <span class="rmeta">${modeName[j.mode] || j.mode || ''} ${j.done}/${j.total} · ${pct}% · ${j.status === 'interrupted' ? '上次断了' : '你终止的'}</span>
       <button type="button" class="ghost small" data-resume-go="${esc(j.id)}">继续跑</button>
+      <button type="button" class="ghost small" data-del-job="${esc(j.id)}" title="删掉这条没跑完的任务（磁盘上的 runs/${esc(j.id)} 一起删）">删掉</button>
     </span>`;
-  }).join('');
+  }).join('') + `<button type="button" class="ghost small" data-clear-unfinished="1" title="把所有没跑完的都删掉（正在跑的会跳过）">全部删掉</button>`;
+}
+
+/* 删掉一条没跑完的任务（或全部）：删完刷新那条横条，别让旧条目一直挂着 */
+async function deleteUnfinished(ids, btn) {
+  const list = (ids && ids.length) ? ids : (state.unfinished || []).map(j => j.id);
+  if (!list.length) return;
+  const tip = ids && ids.length === 1
+    ? `删掉这条没跑完的任务？（${list[0]}，磁盘上的记录一起删，删了不能续跑）`
+    : `把这些没跑完的任务全删掉？（共 ${list.length} 条，正在跑的会跳过）`;
+  if (!window.confirm(tip)) return;
+  if (btn) { btn.disabled = true; btn.textContent = '删着…'; }
+  const done = [];
+  for (const id of list) {
+    try {
+      const r = await fetch('/api/job/' + encodeURIComponent(id), { method: 'DELETE' });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) done.push(id);
+      else if (r.status === 409) { /* 在跑，跳过 */ }
+    } catch { }
+  }
+  if (state.jobId && done.includes(state.jobId)) { state.jobId = null; state.job = null; }
+  await loadUnfinished();
+  if (done.length && typeof toastTip === 'function') toastTip(`删掉 ${done.length} 条没跑完的`);
 }
 
 async function loadUnfinished() {
@@ -1920,8 +1963,12 @@ function bindResumeBar() {
   const bar = $('#resumeBar');
   if (!bar) return;
   bar.addEventListener('click', e => {
-    const b = e.target.closest('[data-resume-go]');
-    if (b && !b.disabled) resumeJob(b.dataset.resumeGo);
+    const go = e.target.closest('[data-resume-go]');
+    if (go && !go.disabled) { resumeJob(go.dataset.resumeGo); return; }
+    const del = e.target.closest('[data-del-job]');
+    if (del && !del.disabled) { deleteUnfinished([del.dataset.delJob], del); return; }
+    const clr = e.target.closest('[data-clear-unfinished]');
+    if (clr && !clr.disabled) { deleteUnfinished(null, clr); }
   });
 }
 
@@ -2142,6 +2189,19 @@ async function reportPayload(mode) {
   if (!blocks.length) {
     if (await hydrateLastJob()) { try { blocks = exportBlocks(mode); } catch { blocks = []; } }
   }
+  /* 队列里存下来的老项只有默认卡组一块（老版本写进去的）：任务本身有多路就按任务重建，
+     否则数据图会只有「默认卡组」一栏，另外两张候选卡的数据看不见。 */
+  if (mode !== 'single' && blocks.length <= 1 && state.job && (state.job.variants || []).length > 1
+      && (state.job.variants || []).some(v => v && v.summary)) {
+    const bl = blocksFromJob(state.job, mode);
+    if (bl && bl.length > blocks.length) {
+      const enc = state.job.encounter || (blocks[0] && blocks[0].rows[0] && blocks[0].rows[0].enc) || '';
+      blocks = bl.map(b => ({
+        key: b.key, title: b.title, note: b.note, cardId: b.cardId || null,
+        rows: [{ enc, name: qName(enc), s: b.summary, cardId: b.cardId || null }],
+      }));
+    }
+  }
   if (!blocks.length && state.job && state.job.variants) {
     const job = state.job;
     blocks = job.variants.map((v, i) => {
@@ -2298,6 +2358,24 @@ function renderResults(job) {
 
 /* 导出（2026-11-27 23:1x 他说的：中间那张数据图取消，不管单场 / 对比 / 升级 / 排队，
    统一导出「整组」那份数据）——一行 = 一只怪（对比/升级里的一路），列和原来那张整组表一样。 */
+/* 一次任务的每一路（默认卡组 + 每张候选卡）各压一份摘要，导出时按块分开。
+   2026-12-02 加：手动「只跑这一只怪」的队列项也要用它，不然数据图只剩默认卡组。 */
+function blocksFromJob(job, mode) {
+  const vs = (job && job.variants) || [];
+  if (!vs.length) return null;
+  const out = [];
+  const baseSum = (vs[0] && vs[0].summary) || null;
+  if (baseSum) out.push({ key: 'base', title: '默认卡组', note: mode === 'single' ? '' : '不放这张牌', summary: packSummary(baseSum) });
+  const seen = new Set();
+  for (const v of vs.slice(1)) {
+    const cid = v && v.card && v.card.cardId;
+    if (!cid || seen.has(cid) || !v.summary) continue;
+    seen.add(cid);
+    out.push({ key: 'card:' + cid, title: cardName(cid), note: '换上这张牌', cardId: cid, summary: packSummary(v.summary) });
+  }
+  return out.length ? out : null;
+}
+
 function exportBlocks(mode) {
   const q = qArr(mode).filter(it => it.done && (it.summary || it.estSummary));
   const blocks = [];
@@ -2822,7 +2900,7 @@ async function runCompare() {
       deck: deckForRequest(),
       relics: relicsForRequest(), potions: state.potions, encounter: state.encounter,
       character: state.character, ascension: state.ascension, actIndex: state.actIndex || 0,
-      ...modePayload(), hp: state.hp, maxHp: state.maxHp, count: state.count, prefix: state.prefix || 'CMP',
+      ...modePayload(), hp: state.hp, maxHp: state.maxHp, gold: goldValue(), count: state.count, prefix: state.prefix || 'CMP',
       potionPolicy: state.potionPolicy, concurrency: CONCURRENCY, noDb: !!state.noDb, profile: 'VeryHigh', beam: 135,
       nodes: 100000, budget: Number($('#cmpBudget').value) || 8000,
       noBaseline: !!($('#cmpNoBase') && $('#cmpNoBase').checked),
@@ -3086,7 +3164,7 @@ async function runRest() {
       deck: deckForRequest(),
       relics: relicsForRequest(), potions: state.potions, encounter: state.encounter,
       character: state.character, ascension: state.ascension, actIndex: state.actIndex || 0,
-      ...modePayload(), hp: state.hp, maxHp: state.maxHp, count: state.count, prefix: state.prefix || 'REST',
+      ...modePayload(), hp: state.hp, maxHp: state.maxHp, gold: goldValue(), count: state.count, prefix: state.prefix || 'REST',
       potionPolicy: state.potionPolicy, concurrency: CONCURRENCY, noDb: !!state.noDb, profile: 'VeryHigh', beam: 135,
       nodes: 100000, budget: Number($('#restBudget').value) || 8000,
       targetIndex,
@@ -3244,7 +3322,7 @@ function solvePayload(enc) {
   return {
     deck: deckForRequest(), relics: relicsForRequest(), potions: state.potions, encounter: enc,
     character: state.character, ascension: state.ascension, actIndex: state.actIndex || 0,
-    ...modePayload(), hp: state.hp, maxHp: state.maxHp, count: state.count, prefix: state.prefix || 'Q',
+    ...modePayload(), hp: state.hp, maxHp: state.maxHp, gold: goldValue(), count: state.count, prefix: state.prefix || 'Q',
     potionPolicy: state.potionPolicy, concurrency: CONCURRENCY, noDb: !!state.noDb, profile: 'VeryHigh', beam: 135,
     nodes: 100000, budget: 5000,
     label: resultLabel(),
@@ -3254,7 +3332,7 @@ function cmpPayload(enc) {
   return {
     deck: deckForRequest(), relics: relicsForRequest(), potions: state.potions, encounter: enc,
     character: state.character, ascension: state.ascension, actIndex: state.actIndex || 0,
-    ...modePayload(), hp: state.hp, maxHp: state.maxHp, count: state.count, prefix: state.prefix || 'CMP',
+    ...modePayload(), hp: state.hp, maxHp: state.maxHp, gold: goldValue(), count: state.count, prefix: state.prefix || 'CMP',
     potionPolicy: state.potionPolicy, concurrency: CONCURRENCY, noDb: !!state.noDb, profile: 'VeryHigh', beam: 135,
     nodes: 100000, budget: Number($('#cmpBudget') && $('#cmpBudget').value) || 8000,
     noBaseline: !!($('#cmpNoBase') && $('#cmpNoBase').checked),
@@ -3266,7 +3344,7 @@ function upgPayload(enc) {
   return {
     deck: deckForRequest(), relics: relicsForRequest(), potions: state.potions, encounter: enc,
     character: state.character, ascension: state.ascension, actIndex: state.actIndex || 0,
-    ...modePayload(), hp: state.hp, maxHp: state.maxHp, count: state.count, prefix: state.prefix || 'UP',
+    ...modePayload(), hp: state.hp, maxHp: state.maxHp, gold: goldValue(), count: state.count, prefix: state.prefix || 'UP',
     potionPolicy: state.potionPolicy, concurrency: CONCURRENCY, noDb: !!state.noDb, profile: 'VeryHigh', beam: 135,
     nodes: 100000, budget: Number($('#upBudget') && $('#upBudget').value) || 8000,
     picks: state.upPicks.map(i => ({ index: i })),
@@ -3335,7 +3413,10 @@ async function runQueue(mode) {
           it.winrate = s.winrate;
           it.summary = s;
           it.estSummary = s;
-          if (it.est) it.blocks = [{ key: 'base', title: '默认卡组', note: mode === 'single' ? '' : '不放这张牌', summary: packSummary(s) }];
+          if (it.est) {
+            const bl0 = blocksFromJob(job, mode);
+            it.blocks = bl0 || [{ key: 'base', title: '默认卡组', note: mode === 'single' ? '' : '不放这张牌', summary: packSummary(s) }];
+          }
           it.status = `被终止 ${s.runs || (bv.results || []).length}/${(job && job.total) || '?'}`;
           const csvBtn = document.getElementById('csv'); if (csvBtn) csvBtn.disabled = false;
           state.job = job;            // 让「测算结果」也有数（单场看的就是它）
@@ -3368,20 +3449,17 @@ async function runQueue(mode) {
         } : null;
       }
       // 组里的一只怪：对比/升级模式下要报「用了这张牌」那一路的数，不是不放这张牌的基线
+      /* 2026-12-02：以前这里只在 it.est（整组排队）时才把每一路的摘要存进 blocks，
+         手动「只跑这一只怪」排进来的项没有 est，导出/数据图就只剩默认卡组一栏
+         （他那份 13:16 的报告就是这样：跑了 base/v1/v2 各 100 局，图上只有默认卡组）。
+         现在不管是不是 est，只要 job 有多路变体就存 blocks。 */
+      const bl = blocksFromJob(job, mode);
+      if (bl && bl.length) it.blocks = bl;
       if (it.est) {
-        /* 每一路（默认卡组 + 每张候选卡）各存一份压缩摘要：导出时按块分开，别混成一个数 */
         const vs = (job.variants || []);
         const baseV = vs[0] || { summary: s };
         const baseSum = baseV.summary || s || {};
-        it.blocks = [{ key: 'base', title: '默认卡组', note: mode === 'single' ? '' : '不放这张牌', summary: packSummary(baseSum) }];
-        const seen = new Set();
-        for (const v of vs.slice(1)) {
-          const cid = v && v.card && v.card.cardId;
-          if (!cid || seen.has(cid)) continue;
-          seen.add(cid);
-          it.blocks.push({ key: 'card:' + cid, title: cardName(cid), note: '换上这张牌', cardId: cid, summary: packSummary(v.summary || {}) });
-        }
-        const bestBlock = it.blocks.slice(1).slice().sort((a, b) =>
+        const bestBlock = (it.blocks || []).slice(1).slice().sort((a, b) =>
           ((b.summary.winrate || 0) - (a.summary.winrate || 0)) ||
           ((a.summary.avgHpLost == null ? 999 : a.summary.avgHpLost) - (b.summary.avgHpLost == null ? 999 : b.summary.avgHpLost)))[0] || null;
         if (bestBlock) {
